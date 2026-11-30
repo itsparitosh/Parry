@@ -2,8 +2,8 @@
 
 ## 1. Overview
 
-This artifact contains the implementation and evaluation scripts of **Parry**, a
-two-server anonymous bulletin board that extends Remise with accountability.
+This repository contains the C++20 implementation and benchmarking code for **Parry**,
+a two-server anonymous bulletin board that extends Remise with accountability.
 
 A writer first obtains an index i\* and a write proof WP = F_k(i\*) (setup phase).
 Each write request is then **audited**: the two servers recompute F_k(i\*) on secret
@@ -19,32 +19,28 @@ One binary, `parry`, runs one server; it is started twice, as `p0` and `p1`.
 | accountable | **Parry** | (default) |
 | semi-honest | **Parry-SH** | `--semi-honest`: the same protocol without commitments, proofs, signatures and public log |
 
-`docs/IMPLEMENTATION.md` maps each step of the protocol to the code.
-
 ---
 
 ## 2. What the experiments measure
 
-Every request goes through these phases, each timed separately:
+Every request goes through two phases, each part timed separately:
 
-| Phase | What it is | Paid by |
-| --- | --- | --- |
-| **offline** | the authorization package (Paillier MtA; with its proofs in Parry) | every request |
-| **eval** | the DPF of the write, made jointly by the two servers | authorized requests |
-| **audit** | Step 1 and the authorization check (5 rounds) | every request |
-| **write** | one round (shift and final correction word) and one pass over D | authorized requests |
+| Phase | Part | What it is | Paid by |
+| --- | --- | --- | --- |
+| **preprocessing** | authorization package | Paillier MtA (with its proofs in Parry) | every request |
+| | DPF (`eval`) | the DPF of the write, made jointly by the two servers | authorized requests |
+| **online** | audit | Step 1 and the authorization check (5 rounds) | every request |
+| | write | one round (shift and final correction word) and one pass over D | authorized requests |
 
-The scripts report, per request (averaged over all requests):
+The DPF does not depend on the request. In our runs it is made after the audit, only
+for accepted requests, and counted with the preprocessing.
 
-- **online** = `audit + write` (eval excluded), the "with preprocessed DPFs" setting of
-  Remise;
-- **total** = `offline + eval + online`;
-- **throughput / goodput** = requests / authorized requests per second, over the online
-  work only (Remise's "online throughput").
+The scripts report, per request and averaged over all requests:
 
-With `--dpf-mode online` (used for all results) the DPF is made after the audit and
-reported as eval; with `--dpf-mode pre` it is made in preprocessing. Both make the same
-DPF; it does not depend on the request.
+- **online** = audit + write, the "with preprocessed DPFs" setting of Remise;
+- **total** = preprocessing + online;
+- **throughput / goodput** = requests / authorized requests per second, over the
+  online work only (Remise's "online throughput").
 
 Conventions, as in Remise:
 
@@ -128,54 +124,36 @@ round trip two. `Script/run_latency.sh` sets and resets the delay itself.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--semi-honest` | off | run Parry-SH |
-| `--dpf-mode pre\|online` | `pre` | make each DPF in preprocessing, or after the audit (eval) |
 | `--cores C` | all cores | cores used by this server |
-| `--dpf-mem MB` | `512` | memory for making DPFs; more lets several DPFs share their rounds |
-| `--batch` | off | all requests in one epoch |
-| `--check` | off | open D at the end and check every write (not timed) |
 | `--detail` | off | print the cost of every package and step |
 | `--writes W`, `--dpfs K`, `--indices A` | as needed | number of authorization, write and setup packages to preprocess |
-| `--no-fixed-base` | off | no precomputed tables for the proofs (slower, same results) |
-| `--host IP` | `127.0.0.1` | address of `p0` (for `p1` on another machine) |
-| `--port P` | `9200` | TCP port |
-| `--deadline S` | `3600` | seconds a server waits for the other in a round |
-| `--dir D` | `run` | folder for keys and state |
 
-Example: Parry-SH, 2^20 entries, 32-byte entries, half of the requests authorized,
-10 requests, one per epoch:
+Example, as in our runs: Parry-SH, 2^20 entries of 32 bytes, half of the requests
+authorized, 10 requests, one per epoch, one core per server:
 
 ```bash
 # terminal 1
-./parry p0 20 2 0.5 10 1 --cores 1 --dpf-mode online --semi-honest --check
+./parry p0 20 2 0.5 10 1 --cores 1 --dpf-mode online --semi-honest
 # terminal 2
-./parry p1 20 2 0.5 10 1 --cores 1 --dpf-mode online --semi-honest --check
+./parry p1 20 2 0.5 10 1 --cores 1 --dpf-mode online --semi-honest
 ```
 
-The first run creates the servers' keys (about a minute) and caches them in `run/bench/`.
-Each server prints its offline, eval and online costs, Remise's "Experiment Summary"
-(latencies, bandwidth, throughput, goodput) and, with `--check`, `CHECK OK`.
+`--dpf-mode online` makes the DPF after the audit, as in all our runs. The first run
+creates the servers' keys (about a minute) and caches them in `run/bench/`. Each
+server prints its preprocessing and online costs, then Remise's "Experiment Summary"
+(latencies, bandwidth, throughput, goodput).
 
 ---
 
 ## 8. Reproducing the results
 
 All experiments use one core per server, 32-byte entries, 10 requests, one request per
-epoch, DPFs made online and 3 trials, and are run from the `parry` folder.
-Timings depend on the machine; byte counts do not. The largest sizes (2^28 and 2^30)
-take most of the time of a full sweep.
-
-| Paper result | Command | Output | Values |
-| --- | --- | --- | --- |
-| Audit time | §8.2 | `results/`, `results_lat<d>ms/` | `audit_ms` |
-| Request processing time | §8.2 | `results_lat<d>ms/` | total = `offline_ms + eval_ms + online_ms`; online = `online_ms`; error = square root of the sum of the squared `_std` values |
-| Throughput and goodput | §8.3 | `results_dpf_online/` | `throughput`, `goodput` (± `_std`) |
-| Cost breakdown | §8.2, 30 ms | `results_lat30ms/` | preprocessing = `offline_ms + eval_ms`; audit = `audit_ms`; write = 0.5 × `write_ms` |
-| Scaling with cores | §8.4 | `results_cores<c>/`, row 26 | total and online, as above |
-| Bandwidth table | any sweep, row 20 | `results/` | bytes per direction: preprocessing = `offline_kb` × 1000 ÷ 2 per request; audit = `audit_bw_bytes` ÷ (2 × requests); write and DPF = `write_bw_bytes`, `eval_bw_bytes` ÷ (2 × authorized requests) |
+epoch and 3 trials, and are run from the `parry` folder. Timings depend on the machine;
+byte counts do not. The largest sizes (2^28 and 2^30) take most of the time.
 
 ### 8.1 The sweep script
 
-Every experiment is a sweep over database sizes with `Script/run_sweep.sh`:
+Every experiment is a sweep over database sizes:
 
 ```
 Script/run_sweep.sh <auth_frac> [trials] [log_sizes...]
@@ -191,14 +169,10 @@ Script/run_sweep.sh <auth_frac> [trials] [log_sizes...]
 | `LEAFSIZE` | `2` | entry size = 16 × `LEAFSIZE` bytes |
 | `REQUESTS` | `10` | requests per run |
 | `BATCH` | `1` | requests per epoch |
-| `DPF` | `online` | `online` or `pre` |
-| `OUTDIR` | `results` | output folder |
-| `PORT` | `9200` | TCP port |
-| `EXTRA` | empty | more options for `./parry` |
-| `FORCE` | `0` | `1` runs a size even if the memory check fails |
 
-It writes `OUTDIR/summary_auth_frac_<f>.csv` (`summary_semi_honest_auth_frac_<f>.csv`
-for Parry-SH), one row per size, averaged over the trials and the two servers:
+It writes `results/summary_auth_frac_<f>.csv` (`summary_semi_honest_auth_frac_<f>.csv`
+for Parry-SH), one row per size, averaged over the trials and the two servers
+(`OUTDIR=<folder>` writes elsewhere):
 
 | Column | Meaning (per request) |
 | --- | --- |
@@ -210,64 +184,43 @@ for Parry-SH), one row per size, averaged over the trials and the two servers:
 | `throughput`, `goodput` | requests / authorized requests per second |
 | `*_std` | standard deviation over the trials |
 
-Total time per request = `offline_ms + eval_ms + online_ms`.
+Preprocessing = `offline_ms + eval_ms`; total = `offline_ms + eval_ms + online_ms`.
 
-### 8.2 Audit time and request processing time
-
-**What it shows.** The audit time (`audit_ms`), and the total and online time per
-request, as the database grows, without added delay and at 10, 30 and 60 ms.
+### 8.2 Commands for each result
 
 ```bash
-Script/run_sweep.sh 0.5 3                    # Parry,    no added delay
-SEMI_HONEST=1 Script/run_sweep.sh 0.5 3      # Parry-SH, no added delay
-Script/run_latency.sh 3                      # both, at 10, 30 and 60 ms (needs sudo)
-```
+# audit and request processing time, no added delay
+Script/run_sweep.sh 0.5 3                    # Parry
+SEMI_HONEST=1 Script/run_sweep.sh 0.5 3      # Parry-SH
 
-`run_latency.sh [trials] [log_sizes...]` writes `results_lat<d>ms/`. Variables:
-`DELAYS` (default `"10 30 60"`), `BANDWIDTH` (`1000`, Mbit/s), `AUTH_FRAC` (`0.5`),
-`NETEM` (`Script/netem.sh`).
+# the same at 10, 30 and 60 ms (needs sudo); writes results_lat<d>ms/
+Script/run_latency.sh 3
 
-**Read it as:** the audit of Parry does not grow with the database; with delay it is
-about five times the delay (its five rounds). The cost breakdown in the paper uses the
-same runs at 30 ms.
-
-### 8.3 Throughput and goodput
-
-**What it shows.** Throughput and goodput as the database grows, under 30%, 60% and 90%
-unauthorized traffic, without added delay.
-
-```bash
+# throughput and goodput at 30%, 60% and 90% unauthorized traffic; writes results_dpf_online/
 FRACS="0.7 0.4 0.1" Script/run_all.sh 3
-```
 
-`run_all.sh [trials] [log_sizes...]` runs the sweep for each value in `FRACS` (default
-`"0.3 0.6 0.9"`), for Parry and Parry-SH, into `results_dpf_online/`.
-
-**Read it as:** a rejected request costs only its audit, so the throughput of Parry
-rises with the share of unauthorized traffic.
-
-### 8.4 Scaling with cores
-
-**What it shows.** Total and online time per request at 2^26 entries with 1 to 32 cores
-per server. Both servers share one machine, so `CORES=c` needs 2c hardware
-threads (`nproc`).
-
-```bash
+# scaling with cores at 2^26 (CORES=c needs 2c hardware threads, see nproc)
 for c in 1 2 4 8 16 32; do
     CORES=$c OUTDIR=results_cores$c Script/run_sweep.sh 0.5 3 26
     CORES=$c OUTDIR=results_cores$c SEMI_HONEST=1 Script/run_sweep.sh 0.5 3 26
 done
 ```
 
-### 8.5 Bandwidth
+`run_latency.sh [trials] [log_sizes...]` takes `DELAYS` (default `"10 30 60"`),
+`BANDWIDTH` (`1000`, Mbit/s) and `AUTH_FRAC` (`0.5`). `run_all.sh [trials] [log_sizes...]`
+runs Parry and Parry-SH for each value in `FRACS` (default `"0.3 0.6 0.9"`).
 
-The bytes per request are in the `audit_bw_bytes`, `write_bw_bytes`, `eval_bw_bytes`
-and `offline_kb` columns of any sweep. They do not depend on the machine.
+| Paper result | Output | Values |
+| --- | --- | --- |
+| Audit time | `results/`, `results_lat<d>ms/` | `audit_ms` |
+| Request processing time | `results_lat<d>ms/` | total and `online_ms`; error = square root of the sum of the squared `_std` values |
+| Throughput and goodput | `results_dpf_online/` | `throughput`, `goodput` (± `_std`) |
+| Cost breakdown | `results_lat30ms/` | preprocessing; audit = `audit_ms`; write = 0.5 × `write_ms` |
+| Scaling with cores | `results_cores<c>/`, row 26 | total and `online_ms` |
+| Bandwidth table | any sweep, row 20 | bytes per direction: preprocessing = `offline_kb` × 1000 ÷ 2 per request; audit = `audit_bw_bytes` ÷ (2 × requests); write and DPF = `write_bw_bytes`, `eval_bw_bytes` ÷ (2 × authorized requests) |
 
-### 8.6 Baselines
-
-RemiseBB and Spectrum (PACL) are not part of this artifact. RemiseBB comes from the
-Remise artifact, run with the same arguments; Spectrum (PACL) from the PACL codebase.
+RemiseBB and Spectrum (PACL) are not part of this repository: RemiseBB comes from the
+Remise artifact, run with the same arguments, and Spectrum (PACL) from the PACL codebase.
 
 ---
 
@@ -286,29 +239,3 @@ make -C mpc-prf test    # the MPC-PRF and its proofs
 ```
 
 If a server cheats, the other prints `BLAME S<b>: ...` and keeps the signed evidence.
-
----
-
-## 10. Layout
-
-| Folder | Contents |
-| --- | --- |
-| `src/` | `parry.cpp` (one server), `bench.h` (the experiment), `client.cpp` (the writers) |
-| `bb/` | the bulletin board: OT, DPF, packages, requests, setup, write, update of D |
-| `mpc-prf/` | the accountable MPC-PRF: commitments, sharing, Paillier MtA, zero-knowledge proofs, signed log |
-| `remise/` | files taken unchanged from Remise (`aes.h`, `prg.h`, `types.hpp`, the DPF tree) |
-| `Script/` | `run_sweep.sh`, `run_all.sh`, `run_latency.sh`, `netem.sh`, `run_demo.sh` |
-| `tests/` | unit tests and tests with the real programs |
-| `docs/` | `IMPLEMENTATION.md` |
-
----
-
-## 11. Limitations and warning
-
-As in Remise, the joint DPF generation, the final correction word and the local update
-of D are only semi-honest: a cheating server can change the value of an accepted write
-without being blamed, but learns nothing from it. Everything else is accountable.
-
-This implementation is a research prototype for artifact evaluation and benchmarking.
-It has not been hardened for production; do not deploy it or expose it to untrusted
-networks.
