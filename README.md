@@ -54,7 +54,27 @@ Conventions, as in Remise:
 
 ---
 
-## 3. Dependencies
+## 3. Repository structure
+
+```text
+parry/
+├── src/
+│   ├── parry.cpp        # one server: the experiment and the phase-by-phase commands
+│   ├── bench.h          # the experiment: preprocessing, audit, write, timing, summary
+│   └── client.cpp       # parry_client: the writers (registration, requests, check)
+├── bb/                  # the bulletin board: OT, DPF, packages, requests, setup, write, update of D
+├── mpc-prf/             # the MPC-PRF: commitments, sharing, Paillier MtA, proofs, network, signed log
+├── remise/              # files taken unchanged from Remise (AES, PRG, types, DPF tree)
+├── tests/
+│   ├── test_bb.cpp      # unit tests (make test)
+│   └── phase_tests.sh   # the real programs, honest and with one cheating server (make phase-test)
+├── Script/              # experiment scripts (§9)
+└── Makefile
+```
+
+---
+
+## 4. Dependencies
 
 Tested on 64-bit Linux (Ubuntu 24.04), x86-64.
 
@@ -69,7 +89,7 @@ two Intel Xeon Gold 6430 CPUs, 251 GiB RAM, 64-bit Linux.
 
 ---
 
-## 4. Building
+## 5. Building
 
 ```bash
 cd parry
@@ -79,7 +99,7 @@ make           # builds parry, parry_client and test_bb
 
 ---
 
-## 5. Quick check (about 10 minutes)
+## 6. Quick check (about 10 minutes)
 
 ```bash
 make test                                       # unit tests: 57 passed, 0 failed
@@ -89,13 +109,11 @@ SEMI_HONEST=1 Script/run_sweep.sh 0.5 1 16 20   # the same for Parry-SH
 ```
 
 The two sweeps write `results/summary_auth_frac_0.5.csv` and
-`results/summary_semi_honest_auth_frac_0.5.csv` (columns in §8.1).
+`results/summary_semi_honest_auth_frac_0.5.csv` (columns in §9.1).
 
 ---
 
-## 6. Network emulation
-
-Both servers run on one machine, so the delay is set on the loopback device:
+## 7. Network emulation
 
 ```bash
 sudo Script/netem.sh 30 1000   # delay every message by 30 ms, cap 1000 Mbit/s
@@ -107,7 +125,7 @@ round trip two. `Script/run_latency.sh` sets and resets the delay itself.
 
 ---
 
-## 7. Running a single experiment
+## 8. Running a single experiment
 
 ```
 ./parry <p0|p1> <log_nitems> <leafsize> <auth_frac> <num_requests> [batch_size] [options]
@@ -146,7 +164,7 @@ server prints its preprocessing and online costs, then Remise's "Experiment Summ
 
 ---
 
-## 8. Reproducing the results
+## 9. Reproducing the results
 
 All experiments use one core per server, 32-byte entries, 10 requests, one request per
 epoch and 3 trials, and are run from the `parry` folder. Timings depend on the machine;
@@ -154,13 +172,13 @@ byte counts do not. The largest sizes (2^28 and 2^30) take most of the time.
 
 | Script | Purpose |
 | --- | --- |
-| `Script/run_sweep.sh` | one sweep over database sizes (§8.1) |
-| `Script/run_latency.sh` | sweeps at 10, 30 and 60 ms for Parry and Parry-SH (§8.2) |
-| `Script/run_all.sh` | sweeps for several `auth_frac` values for Parry and Parry-SH (§8.2) |
-| `Script/netem.sh` | sets the delay and bandwidth on the loopback device (§6) |
-| `Script/run_demo.sh` | runs every phase of the full system once (§9) |
+| `Script/run_sweep.sh` | one sweep over database sizes (§9.1) |
+| `Script/run_latency.sh` | sweeps at 10, 30 and 60 ms for Parry and Parry-SH (§9.2) |
+| `Script/run_all.sh` | sweeps for several `auth_frac` values for Parry and Parry-SH (§9.2) |
+| `Script/netem.sh` | sets the delay and bandwidth on the loopback device (§7) |
+| `Script/run_demo.sh` | runs every phase of the full system once (§10) |
 
-### 8.1 The sweep script
+### 9.1 The sweep script
 
 Every experiment is a sweep over database sizes:
 
@@ -195,7 +213,7 @@ for Parry-SH), one row per size, averaged over the trials and the two servers
 
 Preprocessing = `offline_ms + eval_ms`; total = `offline_ms + eval_ms + online_ms`.
 
-### 8.2 Commands for each result
+### 9.2 Commands for each result
 
 ```bash
 # audit and request processing time, no added delay
@@ -233,7 +251,7 @@ Remise artifact, run with the same arguments, and Spectrum (PACL) from the PACL 
 
 ---
 
-## 9. Full system and tests
+## 10. Full system and tests
 
 `Script/run_demo.sh` runs every phase once (init, writer registration, preprocessing,
 setup, one write epoch with cover, forged and malformed requests) with files in `run/`,
