@@ -1,0 +1,463 @@
+// cggmp.h: the CGGMP20 proofs about Paillier keys and ciphertexts (pi^prm, pi^mod,
+// pi^fac, pi^enc, pi^aff, pi^dec), written from the paper's figures. Plaintexts are tied
+// to Pedersen commitments in G instead of curve points. A proof uses the verifier's
+// ring-Pedersen parameters; the verifier checks with the CRT (it knows the factors).
+#pragma once
+#include "crypto/paillier.h"
+#include "crypto/pedersen.h"
+#include "crypto/fixedbase.h"
+
+namespace parry {
+
+// ---- sizes ----
+// ell = 384 (field), slack = 384 (a proof shows |x| <= 2^(bits + slack); ZK needs
+// slack >= chal + stat), chal = 256, stat = kappa = 80, nu = 2 ell + slack + stat = 1232
+// (B's mask in MtA), chi = bound for pi^dec (an honest chi has at most 1618 bits).
+struct ZkSizes {
+    unsigned ell = 0, slack = 384, chal = 256, stat = 80, nu = 0, chi = 0;
+    explicit ZkSizes(const Params& P) : ell(bitlen(P.p())) {
+        nu = 2 * ell + slack + stat;
+        chi = nu + slack + 2;
+    }
+};
+
+// ---- small helpers ----
+inline mpz_class pow2k(unsigned k) { return mpz_class(1) << k; }
+
+// uniform in [-B, B]
+inline mpz_class rand_signed(const mpz_class& B) { return rand_below(2 * B + 1) - B; }
+
+// signed <-> non-negative, so values fit into log records
+inline mpz_class zz(const mpz_class& x) { return x >= 0 ? mpz_class(2 * x) : mpz_class(-2 * x - 1); }
+inline mpz_class unzz(const mpz_class& u) { return mpz_odd_p(u.get_mpz_t()) ? mpz_class(-(u + 1) / 2) : mpz_class(u / 2); }
+
+// a^e mod m, also for a negative e (a must be a unit mod m, which every caller checks)
+inline mpz_class powm(const mpz_class& a, const mpz_class& e, const mpz_class& m) {
+    mpz_class r;
+    if (e < 0) {
+        mpz_class ai;
+        if (mpz_invert(ai.get_mpz_t(), a.get_mpz_t(), m.get_mpz_t()) == 0) throw std::domain_error("powm: not a unit");
+        mpz_class ne = -e;
+        mpz_powm(r.get_mpz_t(), ai.get_mpz_t(), ne.get_mpz_t(), m.get_mpz_t());
+    } else {
+        mpz_powm(r.get_mpz_t(), a.get_mpz_t(), e.get_mpz_t(), m.get_mpz_t());
+    }
+    return r;
+}
+
+inline bool unit_mod(const mpz_class& x, const mpz_class& m) { return x > 0 && x < m && gcd(x, m) == 1; }
+
+// (1 + N)^z mod N^2 = 1 + (z mod N) N, for any integer z
+inline mpz_class one_plus_n_pow(const mpz_class& z, const mpz_class& N, const mpz_class& N2) {
+    mpz_class zm = z % N;
+    if (zm < 0) zm += N;
+    return (1 + zm * N) % N2;
+}
+
+// ---- ring-Pedersen parameters ----
+// t = tau^2 for a random tau, s = t^lambda. Commitment to x with randomness m: s^x t^m mod N.
+struct RingPedersen { mpz_class N, s, t; };
+
+struct RingPedersenSecret { RingPedersen pub; mpz_class lam, phi; };
+
+inline RingPedersenSecret ring_pedersen_from(const PaillierKey& k) {
+    RingPedersenSecret r;
+    r.pub.N = k.pub.N;
+    r.phi = (k.prime_P() - 1) * (k.prime_Q() - 1);
+    mpz_class tau;
+    do { tau = rand_below(r.pub.N); } while (gcd(tau, r.pub.N) != 1);
+    r.pub.t = tau * tau % r.pub.N;
+    r.lam = rand_below(r.phi);
+    r.pub.s = powm(r.pub.t, r.lam, r.pub.N);
+    return r;
+}
+
+// s^x t^m mod N. With fixed-base tables for s and t (enable_fast_rp: each server makes them
+// once for the OTHER server's parameters, which its proofs commit with) this costs about one
+// multiplication per 8 exponent bits instead of one squaring per bit; the value is the same.
+inline mpz_class rp_commit(const RingPedersen& rp, const mpz_class& x, const mpz_class& m) {
+    return fixed_powm(rp.s, x, rp.N) * fixed_powm(rp.t, m, rp.N) % rp.N;
+}
+
+// The tables for rp's s and t, for exponents of up to bitlen(N) + 2048 bits: that covers
+// every exponent the provers here use (the largest: gamma of pi^dec, below 2^(chi + slack) N,
+// about bitlen(N) + 2003 bits). About 125 MB for N of 3072 bits; made once (in parallel).
+inline void enable_fast_rp(const RingPedersen& rp) {
+    const unsigned bits = static_cast<unsigned>(bitlen(rp.N)) + 2048;
+    fixed_base_enable(rp.s, rp.N, bits);
+    fixed_base_enable(rp.t, rp.N, bits);
+}
+
+// The verifier's own ring-Pedersen parameters together with its trapdoor.
+// s^x t^m = t^(lambda x + m), and the exponent can be reduced mod phi(N), so the
+// verifier needs one CRT exponentiation instead of two full ones. Same result as
+// rp_commit, so soundness is untouched; it is only faster.
+struct RpVerifier {
+    RingPedersen pub;
+    mpz_class lam;
+    const PaillierKey* key = nullptr;   // the verifier's Paillier key; same modulus N
+
+    mpz_class commit(const mpz_class& x, const mpz_class& m) const {
+        return key->pow_mod_n(pub.t, lam * x + m);
+    }
+    mpz_class pow(const mpz_class& base, const mpz_class& e) const { return key->pow_mod_n(base, e); }
+};
+
+// Fiat-Shamir context common to all proofs here: protocol step, prover, statement.
+inline Transcript zk_transcript(const std::string& kind, const std::string& ctx, int prover) {
+    Transcript t("parry-zk-" + kind);
+    t.put_str(ctx);
+    t.put("prover", prover);
+    return t;
+}
+
+// prm: s is in the group generated by t (so ring-Pedersen commitments hide).
+// 128 rounds with one-bit challenges: A_i = t^a_i, z_i = a_i + e_i lam mod phi.
+constexpr unsigned kPrmRounds = 128;
+
+inline std::vector<mpz_class> prove_prm(const RingPedersenSecret& sec, const std::string& ctx, int prover) {
+    const RingPedersen& rp = sec.pub;
+    std::vector<mpz_class> a(kPrmRounds), A(kPrmRounds);
+    for (unsigned i = 0; i < kPrmRounds; i++) {
+        a[i] = rand_below(sec.phi);
+        A[i] = powm(rp.t, a[i], rp.N);
+    }
+    Transcript tr = zk_transcript("prm", ctx, prover);
+    tr.put("N", rp.N); tr.put("s", rp.s); tr.put("t", rp.t);
+    for (const mpz_class& x : A) tr.put("A", x);
+    mpz_class e = tr.challenge_bits("e", kPrmRounds);
+    std::vector<mpz_class> out(A);
+    for (unsigned i = 0; i < kPrmRounds; i++) {
+        mpz_class z = a[i];
+        if (mpz_tstbit(e.get_mpz_t(), i)) z = (z + sec.lam) % sec.phi;
+        out.push_back(z);
+    }
+    return out;   // A_1..A_m, z_1..z_m
+}
+
+inline bool verify_prm(const RingPedersen& rp, const std::vector<mpz_class>& pf, const std::string& ctx, int prover,
+                       unsigned modulus_bits) {
+    if (bitlen(rp.N) != modulus_bits || mpz_even_p(rp.N.get_mpz_t())) return false;
+    if (!unit_mod(rp.s, rp.N) || !unit_mod(rp.t, rp.N) || rp.t == 1 || rp.s == 1) return false;
+    if (pf.size() != 2 * kPrmRounds) return false;
+    Transcript tr = zk_transcript("prm", ctx, prover);
+    tr.put("N", rp.N); tr.put("s", rp.s); tr.put("t", rp.t);
+    for (unsigned i = 0; i < kPrmRounds; i++) tr.put("A", pf[i]);
+    mpz_class e = tr.challenge_bits("e", kPrmRounds);
+    for (unsigned i = 0; i < kPrmRounds; i++) {
+        const mpz_class &A = pf[i], &z = pf[kPrmRounds + i];
+        if (!unit_mod(A, rp.N) || z < 0 || z >= rp.N) return false;
+        mpz_class rhs = mpz_tstbit(e.get_mpz_t(), i) ? mpz_class(A * rp.s % rp.N) : A;
+        if (powm(rp.t, z, rp.N) != rhs) return false;
+    }
+    return true;
+}
+
+// mod: N is a Paillier-Blum modulus (CGGMP20, Fig. "Paillier-Blum modulus ZK").
+// The prover picks w with Jacobi symbol -1. For challenges y_i it shows
+//   z_i^N = y_i            (N-th roots exist for all y, so gcd(N, phi(N)) = 1)
+//   x_i^4 = (-1)^a w^b y_i (fourth roots, so N is a Blum integer)
+constexpr unsigned kModRounds = 128;
+
+// A fourth root of a quadratic residue a mod a prime P = 3 mod 4.
+inline mpz_class fourth_root_mod_prime(const mpz_class& a, const mpz_class& P) {
+    const mpz_class e = (P + 1) / 4;
+    auto qr_sqrt = [&](const mpz_class& v) {      // the square root of v that is itself a residue
+        mpz_class r = powm(v, e, P);
+        if (mpz_legendre(r.get_mpz_t(), P.get_mpz_t()) != 1) r = P - r;
+        return r;
+    };
+    return qr_sqrt(qr_sqrt(a));
+}
+
+inline std::vector<mpz_class> mod_challenges(const mpz_class& N, const mpz_class& w, const std::string& ctx, int prover) {
+    Transcript tr = zk_transcript("mod", ctx, prover);
+    tr.put("N", N); tr.put("w", w);
+    std::vector<mpz_class> y(kModRounds);
+    for (unsigned i = 0; i < kModRounds; i++) y[i] = tr.challenge_mod("y", N);
+    return y;
+}
+
+inline std::vector<mpz_class> prove_mod(const PaillierKey& k, const std::string& ctx, int prover) {
+    const mpz_class &N = k.pub.N, &P = k.prime_P(), &Q = k.prime_Q();
+    mpz_class w;
+    do { w = rand_below(N); } while (mpz_jacobi(w.get_mpz_t(), N.get_mpz_t()) != -1);
+    std::vector<mpz_class> y = mod_challenges(N, w, ctx, prover);
+    const mpz_class phi = (P - 1) * (Q - 1);
+    mpz_class ninv;
+    mpz_invert(ninv.get_mpz_t(), N.get_mpz_t(), phi.get_mpz_t());
+    mpz_class Pinv;   // P^-1 mod Q, for the CRT
+    mpz_invert(Pinv.get_mpz_t(), P.get_mpz_t(), Q.get_mpz_t());
+    std::vector<mpz_class> out = {w};
+    for (unsigned i = 0; i < kModRounds; i++) {
+        if (gcd(y[i], N) != 1) throw std::runtime_error("prove_mod: challenge shares a factor with N");
+        // pick a, b so that (-1)^a w^b y is a residue mod P and mod Q
+        int fa = -1, fb = -1;
+        mpz_class yp;
+        for (int a = 0; a < 2 && fa < 0; a++)
+            for (int b = 0; b < 2 && fa < 0; b++) {
+                mpz_class v = y[i];
+                if (b) v = v * w % N;
+                if (a) v = (N - v) % N;
+                if (mpz_legendre(v.get_mpz_t(), P.get_mpz_t()) == 1 && mpz_legendre(v.get_mpz_t(), Q.get_mpz_t()) == 1) {
+                    fa = a; fb = b; yp = v;
+                }
+            }
+        if (fa < 0) throw std::runtime_error("prove_mod: N is not a Blum integer");
+        mpz_class xp = fourth_root_mod_prime(yp % P, P), xq = fourth_root_mod_prime(yp % Q, Q);
+        mpz_class tt = (xq - xp) % Q;
+        if (tt < 0) tt += Q;
+        mpz_class x = xp + P * (tt * Pinv % Q);   // CRT
+        mpz_class z = powm(y[i], ninv, N);
+        out.insert(out.end(), {x, mpz_class(2 * fa + fb), z});
+    }
+    return out;   // w, then (x_i, 2a_i + b_i, z_i) per round
+}
+
+inline bool verify_mod(const mpz_class& N, const std::vector<mpz_class>& pf, const std::string& ctx, int prover) {
+    if (pf.size() != 1 + 3 * kModRounds) return false;
+    if (N < 3 || mpz_even_p(N.get_mpz_t()) || mpz_probab_prime_p(N.get_mpz_t(), 30) != 0) return false;
+    const mpz_class& w = pf[0];
+    if (!unit_mod(w, N) || mpz_jacobi(w.get_mpz_t(), N.get_mpz_t()) != -1) return false;
+    std::vector<mpz_class> y = mod_challenges(N, w, ctx, prover);
+    for (unsigned i = 0; i < kModRounds; i++) {
+        const mpz_class &x = pf[1 + 3 * i], &ab = pf[2 + 3 * i], &z = pf[3 + 3 * i];
+        if (!unit_mod(y[i], N) || x <= 0 || x >= N || z <= 0 || z >= N || ab < 0 || ab > 3) return false;
+        if (powm(z, N, N) != y[i]) return false;
+        mpz_class v = y[i];
+        if (mpz_tstbit(ab.get_mpz_t(), 0)) v = v * w % N;
+        if (mpz_tstbit(ab.get_mpz_t(), 1)) v = (N - v) % N;
+        if (powm(x, 4, N) != v) return false;
+    }
+    return true;
+}
+
+// fac: N0 = p q with both factors large (CGGMP20 Pi^fac), with the verifier's (N, s, t).
+//   P = s^p t^mu, Q = s^q t^nu, A = s^alpha t^x, B = s^beta t^y, T = Q^alpha t^r, R = s^N0 t^sigma
+//   z1 = alpha + e p, z2 = beta + e q, w1 = x + e mu, w2 = y + e nu, v = r + e (sigma - nu p)
+// Checks: s^z1 t^w1 = A P^e, s^z2 t^w2 = B Q^e, Q^z1 t^v = T R^e, |z1|, |z2| small.
+// Ranges are set for e of 256 bits and kappa = 80 (each mask 2^80 times the term it hides).
+inline mpz_class fac_challenge(const ZkSizes& Z, const mpz_class& N0, const RingPedersen& rp,
+                               const std::vector<mpz_class>& first, const std::string& ctx, int prover) {
+    Transcript tr = zk_transcript("fac", ctx, prover);
+    tr.put("N0", N0); tr.put("N", rp.N); tr.put("s", rp.s); tr.put("t", rp.t);
+    for (const mpz_class& x : first) tr.put("m", x);
+    return tr.challenge_bits("e", Z.chal);
+}
+
+inline std::vector<mpz_class> prove_fac(const ZkSizes& Z, const PaillierKey& k, const RingPedersen& rp,
+                                        const std::string& ctx, int prover) {
+    const mpz_class &N0 = k.pub.N, &p = k.prime_P(), &q = k.prime_Q(), &N = rp.N;
+    mpz_class sq;
+    mpz_sqrt(sq.get_mpz_t(), N0.get_mpz_t());
+    const unsigned c = Z.chal, s = Z.stat;
+    mpz_class alpha = rand_signed(pow2k(c + s) * sq), beta = rand_signed(pow2k(c + s) * sq);
+    mpz_class mu = rand_signed(pow2k(s) * N), nu = rand_signed(pow2k(s) * N);
+    mpz_class sigma = rand_signed(pow2k(s) * N0 * N);
+    mpz_class r = rand_signed(pow2k(c + 2 * s + 2) * N0 * N);
+    mpz_class x = rand_signed(pow2k(c + 2 * s) * N), y = rand_signed(pow2k(c + 2 * s) * N);
+    mpz_class Pc = rp_commit(rp, p, mu), Qc = rp_commit(rp, q, nu);
+    mpz_class A = rp_commit(rp, alpha, x), B = rp_commit(rp, beta, y);
+    mpz_class T = powm(Qc, alpha, N) * powm(rp.t, r, N) % N;
+    std::vector<mpz_class> first = {Pc, Qc, A, B, T, zz(sigma)};
+    mpz_class e = fac_challenge(Z, N0, rp, first, ctx, prover);
+    std::vector<mpz_class> out = first;
+    out.push_back(zz(alpha + e * p));
+    out.push_back(zz(beta + e * q));
+    out.push_back(zz(x + e * mu));
+    out.push_back(zz(y + e * nu));
+    out.push_back(zz(r + e * (sigma - nu * p)));
+    return out;   // P, Q, A, B, T, sigma, z1, z2, w1, w2, v
+}
+
+inline bool verify_fac(const ZkSizes& Z, const mpz_class& N0, const RingPedersen& rp, const std::vector<mpz_class>& pf,
+                       const std::string& ctx, int prover) {
+    if (pf.size() != 11) return false;
+    const mpz_class& N = rp.N;
+    for (int i = 0; i < 5; i++)
+        if (!unit_mod(pf[i], N)) return false;
+    std::vector<mpz_class> first(pf.begin(), pf.begin() + 6);
+    mpz_class e = fac_challenge(Z, N0, rp, first, ctx, prover);
+    const mpz_class &Pc = pf[0], &Qc = pf[1], &A = pf[2], &B = pf[3], &T = pf[4];
+    mpz_class sigma = unzz(pf[5]), z1 = unzz(pf[6]), z2 = unzz(pf[7]), w1 = unzz(pf[8]), w2 = unzz(pf[9]), v = unzz(pf[10]);
+    mpz_class sq;
+    mpz_sqrt(sq.get_mpz_t(), N0.get_mpz_t());
+    const mpz_class bound = pow2k(Z.chal + Z.stat + 1) * sq;
+    if (abs(z1) > bound || abs(z2) > bound) return false;
+    if (rp_commit(rp, z1, w1) != A * powm(Pc, e, N) % N) return false;
+    if (rp_commit(rp, z2, w2) != B * powm(Qc, e, N) % N) return false;
+    mpz_class R = rp_commit(rp, N0, sigma);
+    return powm(Qc, z1, N) * powm(rp.t, v, N) % N == T * powm(R, e, N) % N;
+}
+
+// enc: E = (1+N_A)^a eta^N_A, C = g^a h^rho, |a| <= 2^(bits + slack) (CGGMP20 Pi^enc, C in
+// place of a*G), with the verifier's (N, s, t).
+//   S = s^a t^mu, T = s^alpha t^gamma, A = (1+N_A)^alpha r^N_A, D = g^alpha h^rho'
+//   z1 = alpha + e a, z2 = r eta^e, z3 = gamma + e mu, z4 = rho' + e rho
+// Sent as (S, e, z1..z4); the verifier recomputes T, A, D and checks they hash to e.
+struct EncProof { mpz_class S, e, z1, z2, z3, z4; };
+constexpr size_t kEncProofLen = 6;
+
+inline std::vector<mpz_class> flatten(const EncProof& p) { return {p.S, p.e, zz(p.z1), p.z2, zz(p.z3), p.z4}; }
+inline bool parse_enc(const std::vector<mpz_class>& v, size_t at, EncProof& p) {
+    if (v.size() < at + kEncProofLen) return false;
+    p = {v[at], v[at + 1], unzz(v[at + 2]), v[at + 3], unzz(v[at + 4]), v[at + 5]};
+    return true;
+}
+
+// x^-1 mod m (x must be a unit mod m, which every caller checks)
+inline mpz_class inv_mod(const mpz_class& x, const mpz_class& m) {
+    mpz_class r;
+    if (mpz_invert(r.get_mpz_t(), x.get_mpz_t(), m.get_mpz_t()) == 0) throw std::invalid_argument("inv_mod: not a unit");
+    return r;
+}
+
+inline mpz_class enc_challenge(const ZkSizes& Z, const PaillierPub& pk, const RingPedersen& rp, const mpz_class& E,
+                               const mpz_class& C, const mpz_class& S, const mpz_class& T, const mpz_class& A,
+                               const mpz_class& D, unsigned bits, const std::string& ctx, int prover) {
+    Transcript tr = zk_transcript("enc", ctx, prover);
+    tr.put("NA", pk.N); tr.put("N", rp.N); tr.put("s", rp.s); tr.put("t", rp.t);
+    tr.put("bits", static_cast<int64_t>(bits));
+    tr.put("E", E); tr.put("C", C);
+    tr.put("S", S); tr.put("T", T); tr.put("A", A); tr.put("D", D);
+    return tr.challenge_bits("e", Z.chal);
+}
+
+// Witness: the integer a, the Paillier randomness eta of E, and the randomness rho of C.
+// `own` is the prover's Paillier key (E is under it), used for fast encryption.
+inline EncProof prove_enc(const ZkSizes& Z, const Pedersen& ped, const Field& F, const PaillierKey& own,
+                          const RingPedersen& rp, const mpz_class& E, const mpz_class& C, const mpz_class& a,
+                          const mpz_class& eta, const mpz_class& rho, unsigned bits, const std::string& ctx, int prover) {
+    const PaillierPub& pk = own.pub;
+    EncProof p;
+    const mpz_class alpha = rand_signed(pow2k(bits + Z.slack) - pow2k(bits + Z.chal));
+    const mpz_class mu = rand_signed(pow2k(bits) * rp.N), gamma = rand_signed(pow2k(bits + Z.slack) * rp.N);
+    const mpz_class r = pk.rand_r(), rho2 = F.rand();
+    p.S = rp_commit(rp, a, mu);
+    const mpz_class T = rp_commit(rp, alpha, gamma);
+    const mpz_class A = one_plus_n_pow(alpha, pk.N, pk.N2) * own.enc(0, r) % pk.N2;   // (1+N)^alpha r^N
+    const mpz_class D = ped.commit(F.mod(alpha), rho2);
+    p.e = enc_challenge(Z, pk, rp, E, C, p.S, T, A, D, bits, ctx, prover);
+    p.z1 = alpha + p.e * a;
+    p.z2 = r * powm(eta, p.e, pk.N) % pk.N;
+    p.z3 = gamma + p.e * mu;
+    p.z4 = F.add(rho2, p.e * rho);
+    return p;
+}
+
+// pk: the prover's Paillier key (E is under it). rv: the verifier's own ring-Pedersen.
+// C must be in G (checked by the caller).
+inline bool verify_enc(const ZkSizes& Z, const Pedersen& ped, const Field& F, const PaillierPub& pk,
+                       const RpVerifier& rv, const mpz_class& E, const mpz_class& C, const EncProof& p,
+                       unsigned bits, const std::string& ctx, int prover) {
+    const mpz_class& N = rv.pub.N;
+    if (abs(p.z1) > pow2k(bits + Z.slack)) return false;                       // the range check
+    if (p.e < 0 || p.e >= pow2k(Z.chal) || p.z4 < 0 || p.z4 >= F.p) return false;
+    if (!unit_mod(p.S, N) || !unit_mod(p.z2, pk.N) || !unit_mod(E, pk.N2)) return false;
+    const mpz_class A = one_plus_n_pow(p.z1, pk.N, pk.N2) * pk.enc(0, p.z2) % pk.N2 * inv_mod(powm(E, p.e, pk.N2), pk.N2) % pk.N2;
+    const mpz_class T = rv.commit(p.z1, p.z3) * inv_mod(rv.pow(p.S, p.e), N) % N;
+    const mpz_class D = ped.mul(ped.commit(F.mod(p.z1), p.z4), ped.pow(C, F.neg(p.e)));
+    return enc_challenge(Z, pk, rv.pub, E, C, p.S, T, A, D, bits, ctx, prover) == p.e;
+}
+
+// ---- dec: pi^enc made by the owner of E' about its own decryption ----
+// The owner computes chi (signed decryption) and the unique randomness eta' with
+// E' = (1+N)^chi eta'^N, and proves "E' encrypts the value in Cq, and |chi| is small".
+// Different proof label than enc, so a pi^enc can never be replayed as a pi^dec.
+inline EncProof prove_dec(const ZkSizes& Z, const Pedersen& ped, const Field& F, const PaillierKey& own,
+                          const RingPedersen& rp, const mpz_class& Ep, const mpz_class& Cq, const mpz_class& chi,
+                          const mpz_class& rho_q, const std::string& ctx, int prover) {
+    mpz_class m = chi % own.pub.N;
+    if (m < 0) m += own.pub.N;
+    const mpz_class eta = own.randomness(Ep, m);
+    return prove_enc(Z, ped, F, own, rp, Ep, Cq, chi, eta, rho_q, Z.chi, ctx + ".dec", prover);
+}
+
+inline bool verify_dec(const ZkSizes& Z, const Pedersen& ped, const Field& F, const PaillierPub& pk,
+                       const RpVerifier& rv, const mpz_class& Ep, const mpz_class& Cq, const EncProof& p,
+                       const std::string& ctx, int prover) {
+    return verify_enc(Z, ped, F, pk, rv, Ep, Cq, p, Z.chi, ctx + ".dec", prover);
+}
+
+// aff: E' = E^x (1+N_A)^y xi^N_A, Cx = g^x h^rx, Cq = g^-y h^rq, x and y in range
+// (CGGMP20 Pi^aff-g with commitments in place of points). E, E' under the verifier's N_A.
+//   Sx = s^x t^m, Sy = s^y t^mu, Bx = s^alpha t^gamma, By = s^beta t^delta,
+//   A = E^alpha (1+N_A)^beta r^N_A, Dx = g^alpha h^sx, Dy = g^-beta h^sq
+//   z1 = alpha + e x, z2 = beta + e y, z3 = gamma + e m, z4 = delta + e mu,
+//   w = r xi^e, v1 = sx + e rx, v2 = sq + e rq
+// Sent as (Sx, Sy, e, z1..z4, w, v1, v2); the verifier recomputes the rest.
+struct AffProof { mpz_class Sx, Sy, e, z1, z2, z3, z4, w, v1, v2; };
+constexpr size_t kAffProofLen = 10;
+
+inline std::vector<mpz_class> flatten(const AffProof& p) {
+    return {p.Sx, p.Sy, p.e, zz(p.z1), zz(p.z2), zz(p.z3), zz(p.z4), p.w, p.v1, p.v2};
+}
+inline bool parse_aff(const std::vector<mpz_class>& v, size_t at, AffProof& p) {
+    if (v.size() < at + kAffProofLen) return false;
+    p = {v[at], v[at + 1], v[at + 2], unzz(v[at + 3]), unzz(v[at + 4]), unzz(v[at + 5]), unzz(v[at + 6]), v[at + 7],
+         v[at + 8], v[at + 9]};
+    return true;
+}
+
+inline mpz_class aff_challenge(const ZkSizes& Z, const PaillierPub& pk, const RingPedersen& rp, const mpz_class& E,
+                               const mpz_class& Ep, const mpz_class& Cx, const mpz_class& Cq,
+                               const std::vector<const mpz_class*>& msgs, const std::string& ctx, int prover) {
+    Transcript tr = zk_transcript("aff", ctx, prover);
+    tr.put("NA", pk.N); tr.put("N", rp.N); tr.put("s", rp.s); tr.put("t", rp.t);
+    tr.put("E", E); tr.put("Ep", Ep); tr.put("Cx", Cx); tr.put("Cq", Cq);
+    for (const mpz_class* x : msgs) tr.put("m", *x);   // Sx, Sy, Bx, By, A, Dx, Dy
+    return tr.challenge_bits("e", Z.chal);
+}
+
+// Witness: x, y (integers), xi, rx, rq. pk is the verifier's Paillier key.
+inline AffProof prove_aff(const ZkSizes& Z, const Pedersen& ped, const Field& F, const PaillierPub& pk,
+                          const RingPedersen& rp, const mpz_class& E, const mpz_class& Ep, const mpz_class& Cx,
+                          const mpz_class& Cq, const mpz_class& x, const mpz_class& y, const mpz_class& xi,
+                          const mpz_class& rx, const mpz_class& rq, const std::string& ctx, int prover) {
+    AffProof p;
+    const mpz_class alpha = rand_signed(pow2k(Z.ell + Z.slack) - pow2k(Z.ell + Z.chal));
+    const mpz_class beta = rand_signed(pow2k(Z.nu + Z.slack) - pow2k(Z.nu + Z.chal));
+    // the ranges of m, mu, gamma, delta are the ones of CGGMP20 Pi^aff-g
+    const mpz_class m = rand_signed(pow2k(Z.ell) * rp.N), mu = rand_signed(pow2k(Z.ell) * rp.N);
+    const mpz_class gamma = rand_signed(pow2k(Z.ell + Z.slack) * rp.N), delta = rand_signed(pow2k(Z.ell + Z.slack) * rp.N);
+    const mpz_class r = pk.rand_r(), sx = F.rand(), sq = F.rand();
+    p.Sx = rp_commit(rp, x, m);
+    p.Sy = rp_commit(rp, y, mu);
+    const mpz_class Bx = rp_commit(rp, alpha, gamma);
+    const mpz_class By = rp_commit(rp, beta, delta);
+    const mpz_class A = powm(E, alpha, pk.N2) * one_plus_n_pow(beta, pk.N, pk.N2) % pk.N2 * pk.enc(0, r) % pk.N2;
+    const mpz_class Dx = ped.commit(F.mod(alpha), sx);
+    const mpz_class Dy = ped.commit(F.neg(beta), sq);
+    p.e = aff_challenge(Z, pk, rp, E, Ep, Cx, Cq, {&p.Sx, &p.Sy, &Bx, &By, &A, &Dx, &Dy}, ctx, prover);
+    p.z1 = alpha + p.e * x;
+    p.z2 = beta + p.e * y;
+    p.z3 = gamma + p.e * m;
+    p.z4 = delta + p.e * mu;
+    p.w = r * powm(xi, p.e, pk.N) % pk.N;
+    p.v1 = F.add(sx, p.e * rx);
+    p.v2 = F.add(sq, p.e * rq);
+    return p;
+}
+
+// `own` is the verifier's Paillier key (E and E' are under it) and rv its ring-Pedersen,
+// so every big exponentiation here uses the CRT. Cx and Cq must be in G (checked by the caller).
+inline bool verify_aff(const ZkSizes& Z, const Pedersen& ped, const Field& F, const PaillierKey& own,
+                       const RpVerifier& rv, const mpz_class& E, const mpz_class& Ep, const mpz_class& Cx,
+                       const mpz_class& Cq, const AffProof& p, const std::string& ctx, int prover) {
+    const PaillierPub& pk = own.pub;
+    const mpz_class& N = rv.pub.N;
+    if (abs(p.z1) > pow2k(Z.ell + Z.slack) || abs(p.z2) > pow2k(Z.nu + Z.slack)) return false;   // range checks
+    if (p.e < 0 || p.e >= pow2k(Z.chal) || p.v1 < 0 || p.v1 >= F.p || p.v2 < 0 || p.v2 >= F.p) return false;
+    if (!unit_mod(p.Sx, N) || !unit_mod(p.Sy, N) || !unit_mod(p.w, pk.N) || !unit_mod(E, pk.N2) || !unit_mod(Ep, pk.N2))
+        return false;
+    const mpz_class A = own.pow_mod_n2(E, p.z1) * one_plus_n_pow(p.z2, pk.N, pk.N2) % pk.N2 * own.enc(0, p.w) % pk.N2 *
+                        inv_mod(own.pow_mod_n2(Ep, p.e), pk.N2) % pk.N2;
+    const mpz_class Bx = rv.commit(p.z1, p.z3) * inv_mod(rv.pow(p.Sx, p.e), N) % N;
+    const mpz_class By = rv.commit(p.z2, p.z4) * inv_mod(rv.pow(p.Sy, p.e), N) % N;
+    const mpz_class ne = F.neg(p.e);
+    const mpz_class Dx = ped.mul(ped.commit(F.mod(p.z1), p.v1), ped.pow(Cx, ne));
+    const mpz_class Dy = ped.mul(ped.commit(F.neg(p.z2), p.v2), ped.pow(Cq, ne));
+    return aff_challenge(Z, pk, rv.pub, E, Ep, Cx, Cq, {&p.Sx, &p.Sy, &Bx, &By, &A, &Dx, &Dy}, ctx, prover) == p.e;
+}
+
+}  // namespace parry
