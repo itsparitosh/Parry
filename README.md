@@ -99,7 +99,7 @@ make           # builds parry, parry_client and test_bb
 
 ---
 
-## 6. Quick check (about 10 minutes)
+## 6. Quick check
 
 ```bash
 make test                                       # unit tests: 57 passed, 0 failed
