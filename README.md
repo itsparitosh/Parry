@@ -1,4 +1,4 @@
-# Parry: Accountable Authorized Anonymous Communication
+# Parry: Constant-Cost Authorization Checks for Anonymous Broadcast Systems
 
 ## 1. Overview
 
@@ -8,15 +8,16 @@ a two-server anonymous bulletin board that extends Remise with accountability.
 A writer first obtains an index i\* and a write proof WP = F_k(i\*) (setup phase).
 Each write request is then **audited**: the two servers recompute F_k(i\*) on secret
 shares and compare it with WP, without touching the database. An accepted request is
-**written** into the XOR-shared board D with a DPF. In the accountable mode every
-message is committed, proven and signed, so a server that cheats is blamed from
-signed evidence.
+**written** into the XOR-shared board D with a DPF. Parry runs in two modes: in
+semi-honest mode the servers follow the protocol; in malicious mode every server
+message is also committed, proven and signed, so a server that cheats is blamed from
+signed evidence (identifiable abort and public accountability).
 
 One binary, `parry`, runs one server; it is started twice, as `p0` and `p1`.
 
 | Mode | Paper name | Option |
 | --- | --- | --- |
-| accountable | **Parry** | (default) |
+| malicious | **Parry** | (default) |
 | semi-honest | **Parry-SH** | `--semi-honest`: the same protocol without commitments, proofs, signatures and public log |
 
 ---
@@ -27,7 +28,7 @@ Every request goes through two phases, each part timed separately:
 
 | Phase | Part | What it is | Paid by |
 | --- | --- | --- | --- |
-| **preprocessing** | authorization package | Paillier MtA (with its proofs in Parry) | every request |
+| **preprocessing** | authorization package | Paillier MtA (with its proofs in malicious mode) | every request |
 | | DPF (`eval`) | the DPF of the write, made jointly by the two servers | authorized requests |
 | **online** | audit | Step 1 and the authorization check (5 rounds) | every request |
 | | write | one round (shift and final correction word) and one pass over D | authorized requests |
@@ -150,6 +151,14 @@ server prints its preprocessing and online costs, then Remise's "Experiment Summ
 All experiments use one core per server, 32-byte entries, 10 requests, one request per
 epoch and 3 trials, and are run from the `parry` folder. Timings depend on the machine;
 byte counts do not. The largest sizes (2^28 and 2^30) take most of the time.
+
+| Script | Purpose |
+| --- | --- |
+| `Script/run_sweep.sh` | one sweep over database sizes (§8.1) |
+| `Script/run_latency.sh` | sweeps at 10, 30 and 60 ms for Parry and Parry-SH (§8.2) |
+| `Script/run_all.sh` | sweeps for several `auth_frac` values for Parry and Parry-SH (§8.2) |
+| `Script/netem.sh` | sets the delay and bandwidth on the loopback device (§6) |
+| `Script/run_demo.sh` | runs every phase of the full system once (§9) |
 
 ### 8.1 The sweep script
 
